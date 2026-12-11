@@ -42,6 +42,7 @@ this before installing.
 |---|---|---|
 | Your computer | `~/.x1plus_orca_plugin/last_host.txt` (last printer address) | Pre-filling the printer address |
 | Your computer | `~/.x1plus_orca_plugin/id_rsa` (SSH private key the plugin generates), **only if you remember a printer** | Logging in without the password |
+| Your computer (Windows only) | `~/.x1plus_orca_plugin/dll/python3.dll`, **only if Orca's bundled Python lacks it** (current Orca builds do). A small generated file with no code inside: it only redirects to Orca's own `python3XX.dll` | Lets the SSH library (paramiko → cryptography/bcrypt) load. Without it the plugin fails with "DLL load failed while importing _rust" |
 | Your computer | Orca's filament presets, read-only, through Orca's plugin API | Pre-filling the form |
 | Network | SSH (port 22) to the printer address you type in | Nothing else: no internet, no telemetry |
 | Printer | Appends the plugin's **public** key to `/root/.ssh/authorized_keys`, **only if you remember the printer** | Key-based login |

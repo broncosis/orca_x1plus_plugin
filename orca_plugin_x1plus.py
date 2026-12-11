@@ -11,8 +11,11 @@
 #   - Your computer: ONE folder, ~/.x1plus_orca_plugin/, which holds
 #     last_host.txt (the last printer address you used) and, ONLY if you
 #     choose "Remember this printer", id_rsa (an SSH private key this plugin
-#     generates for itself). Nothing else on your computer is read or
-#     written. Your own ~/.ssh/ is never touched.
+#     generates for itself). On Windows only, if Orca's Python is missing
+#     python3.dll, it also holds dll/python3.dll: a generated table that
+#     redirects to Orca's own python3XX.dll (no code inside) so the SSH
+#     library can load -- see SHIM_DIR below. Nothing else on your computer
+#     is read or written. Your own ~/.ssh/ is never touched.
 #   - Root password: used for one connection, held in memory only, never
 #     saved. Without "Remember", you type it on every push and the plugin
 #     keeps no login to the printer at all.
@@ -59,15 +62,11 @@ import html
 import json
 import os
 import re
+import sys
 import threading
 import uuid
 
 import orca
-
-try:
-    import paramiko
-except ImportError:
-    paramiko = None
 
 
 # This plugin's own folder. It is the only place on your computer the
@@ -98,6 +97,158 @@ def _ensure_key_dir():
     unconditionally would prompt on every run."""
     if not os.path.isdir(KEY_DIR):
         os.makedirs(KEY_DIR, mode=0o700, exist_ok=True)
+
+
+# --- Windows workaround: Orca's embedded Python has no python3.dll ---------
+#
+# paramiko needs cryptography, bcrypt and pynacl. On Windows those ship only
+# as "abi3" wheels, whose native modules link against python3.dll (the
+# stable-ABI forwarder that a normal Python install has next to
+# python312.dll). Orca's bundled Python ships python312.dll but not
+# python3.dll, so `import paramiko` dies with
+#   ImportError: DLL load failed while importing _rust
+# even though uv installed everything correctly.
+#
+# python3.dll contains no code: it is a table that redirects every
+# function name to python3XX.dll. So the plugin builds an equivalent table
+# itself from the export names of the python3XX.dll already loaded in Orca,
+# writes it to SHIM_DIR, adds SHIM_DIR to the DLL search path, and retries
+# the import. Nothing is downloaded, and the file contains no machine code.
+# Not needed (and not used) on macOS/Linux or on an Orca build that ships
+# python3.dll.
+SHIM_DIR = os.path.join(KEY_DIR, "dll")
+SHIM_PATH = os.path.join(SHIM_DIR, "python3.dll")
+_dll_dir_handle = None  # must stay referenced, closing it drops the search dir
+
+
+def _build_python3_forwarder():
+    """Return the bytes of a PE DLL named python3.dll that forwards every
+    export of the running python3XX.dll to it."""
+    import ctypes
+    import struct
+
+    base = sys.dllhandle  # load address of python3XX.dll in this process
+
+    def u16(rva):
+        return struct.unpack("<H", ctypes.string_at(base + rva, 2))[0]
+
+    def u32(rva):
+        return struct.unpack("<I", ctypes.string_at(base + rva, 4))[0]
+
+    pe = u32(0x3C)
+    machine = u16(pe + 4)  # x64 or ARM64: copy whatever Python itself is
+    opt = pe + 24
+    if u16(opt) != 0x20B:
+        raise RuntimeError("unexpected python DLL format (not PE32+)")
+    exp = u32(opt + 112)
+    n_names, names_at = u32(exp + 24), u32(exp + 32)
+    names = sorted({ctypes.string_at(base + u32(names_at + 4 * i)) for i in range(n_names)})
+
+    path_buf = ctypes.create_unicode_buffer(32768)
+    ctypes.windll.kernel32.GetModuleFileNameW(ctypes.c_void_p(base), path_buf, len(path_buf))
+    target = os.path.splitext(os.path.basename(path_buf.value))[0].encode("ascii")  # b"python312"
+
+    # One read-only section at RVA 0x1000: export directory, address table
+    # (each entry points at a "python312.Name" forwarder string inside the
+    # export directory, which is what marks it as a forwarder), sorted name
+    # table, ordinal table, strings; then an empty base-relocation block so
+    # the loader may place the image at any address.
+    sec, n = 0x1000, len(names)
+    eat = sec + 40
+    npt = eat + 4 * n
+    ords = npt + 4 * n
+    str_base = ords + 2 * n
+    strings = bytearray()
+
+    def add(s):
+        rva = str_base + len(strings)
+        strings.extend(s + b"\0")
+        return rva
+
+    dll_name_rva = add(b"python3.dll")
+    name_rvas = [add(nm) for nm in names]
+    fwd_rvas = [add(target + b"." + nm) for nm in names]
+    body = (
+        struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, dll_name_rva, 1, n, n, eat, npt, ords)
+        + struct.pack(f"<{n}I", *fwd_rvas)
+        + struct.pack(f"<{n}I", *name_rvas)
+        + struct.pack(f"<{n}H", *range(n))
+        + strings
+    )
+    exp_size = len(body)
+    body += b"\0" * (-len(body) % 4)
+    reloc_rva = sec + len(body)
+    body += struct.pack("<IIHH", sec, 12, 0, 0)
+
+    virt_size = len(body)
+    raw_size = (virt_size + 0x1FF) & ~0x1FF
+    image_size = sec + ((virt_size + 0xFFF) & ~0xFFF)
+    dirs = [(0, 0)] * 16
+    dirs[0] = (sec, exp_size)  # export table
+    dirs[5] = (reloc_rva, 12)  # base relocations
+    headers = (
+        b"MZ" + b"\0" * 58 + struct.pack("<I", 0x40)
+        + b"PE\0\0"
+        # machine, 1 section, no timestamp/symbols, 240-byte optional
+        # header, characteristics = executable | large-address-aware | DLL
+        + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 240, 0x2022)
+        + struct.pack(
+            "<HBBIIIIIQIIHHHHHHIIIIHHQQQQII",
+            0x20B, 14, 0,          # PE32+, linker version
+            0, raw_size, 0,        # code / initialized / uninitialized size
+            0, sec,                # no entry point, base of code
+            0x180000000, 0x1000, 0x200,
+            6, 0, 0, 0, 6, 0, 0,   # OS / image / subsystem versions, reserved
+            image_size, 0x200, 0,  # image size, header size, checksum
+            2, 0x0160,             # GUI; high-entropy VA | dynamic base | NX
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        )
+        + b"".join(struct.pack("<II", *d) for d in dirs)
+        + struct.pack("<8sIIIIIIHHI", b".rdata", virt_size, sec, raw_size, 0x200, 0, 0, 0, 0, 0x40000040)
+    )
+    return headers.ljust(0x200, b"\0") + body.ljust(raw_size, b"\0")
+
+
+def _import_paramiko_with_python3_shim():
+    global _dll_dir_handle
+    data = _build_python3_forwarder()
+    existing = None
+    if os.path.isfile(SHIM_PATH):
+        with open(SHIM_PATH, "rb") as f:
+            existing = f.read()
+    if existing != data:
+        _ensure_key_dir()
+        if not os.path.isdir(SHIM_DIR):
+            os.makedirs(SHIM_DIR, exist_ok=True)
+        with open(SHIM_PATH, "wb") as f:
+            f.write(data)
+    _dll_dir_handle = os.add_dll_directory(SHIM_DIR)
+    for name in list(sys.modules):  # drop half-imported packages, then retry
+        if name.split(".")[0] in ("paramiko", "cryptography", "bcrypt", "nacl"):
+            del sys.modules[name]
+    import paramiko as _paramiko
+    return _paramiko
+
+
+_PARAMIKO_IMPORT_ERROR = None
+try:
+    import paramiko
+except ImportError as e:
+    paramiko = None
+    _PARAMIKO_IMPORT_ERROR = e
+    if os.name == "nt" and "DLL load failed" in str(e):
+        try:
+            paramiko = _import_paramiko_with_python3_shim()
+            _PARAMIKO_IMPORT_ERROR = None
+        except Exception as e2:
+            _PARAMIKO_IMPORT_ERROR = e2
+
+
+def _paramiko_missing_message():
+    return (
+        "paramiko (the SSH library this plugin needs) couldn't be loaded in "
+        f"Orca's plugin environment: {_PARAMIKO_IMPORT_ERROR}"
+    )
 
 
 class NoSavedKeyError(RuntimeError):
@@ -765,9 +916,7 @@ class PushFilamentToX1Plus(orca.script.ScriptPluginCapabilityBase):
         if paramiko is None:
             return orca.ExecutionResult.failure(
                 orca.PluginResult.FatalError,
-                "paramiko isn't available in Orca's plugin environment -- "
-                "check that the bundled uv installer resolved the PEP 723 "
-                "dependency (see the note at the top of this file).",
+                _paramiko_missing_message(),
             )
 
         profiles, default_name = _list_filament_profiles()
@@ -873,7 +1022,7 @@ class BootstrapX1Plus(orca.script.ScriptPluginCapabilityBase):
         if paramiko is None:
             return orca.ExecutionResult.failure(
                 orca.PluginResult.FatalError,
-                "paramiko isn't available in Orca's plugin environment",
+                _paramiko_missing_message(),
             )
 
         host_attr = html.escape(_load_last_host(), quote=True)
@@ -935,8 +1084,8 @@ class X1PlusPlugin(orca.base):
         # per printer address on first connect.
         try:
             orca.request_permissions(
-                fs_read=[PRIVATE_KEY_PATH, LAST_HOST_PATH],
-                fs_readwrite=[PRIVATE_KEY_PATH, LAST_HOST_PATH],
+                fs_read=[PRIVATE_KEY_PATH, LAST_HOST_PATH, SHIM_PATH],
+                fs_readwrite=[PRIVATE_KEY_PATH, LAST_HOST_PATH, SHIM_PATH],
                 threading=True,
             )
         except Exception:
